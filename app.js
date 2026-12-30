@@ -105,7 +105,7 @@
   const perUnitLabel = product => `per ${product.unit && product.unit.match(/kg|l|gm/i) ? product.unit : "item"}`;
   const windowPoints = (product, days) => product.history.slice(-Math.min(days, product.history.length));
   const shardName = id => `history_${(id % 256).toString(16).padStart(2, "0")}.json`;
-  const historyCache = new Map();
+  const historyCache = new Map(), periods = new Map(); // product id -> price periods as stored
 
   function expandSegments(segments) {
     const points = [];
@@ -132,7 +132,7 @@
     const byId = new Map();
     Object.entries(data.products || {}).forEach(([id, segments]) => {
       const points = expandSegments(segments);
-      if (points.length) byId.set(Number(id), points);
+      if (points.length) { byId.set(Number(id), points); periods.set(Number(id), segments); }
     });
     historyCache.set(shard, byId);
     return byId;
@@ -275,6 +275,7 @@
   function filteredProducts() {
     const query = state.query.trim().toLowerCase();
     return products.filter(product => {
+      if (window.GodKit && window.GodKit.hidden(product.art)) return false;
       const m = metrics(product);
       const matchesQuery = !query || [product.name, product.brand, product.category, product.subcategory].some(v => v.toLowerCase().includes(query));
       const matchesCategory = !state.categories.size || state.categories.has(product.category);
@@ -312,9 +313,23 @@
     });
   }
 
+  // 10,000 cards at once froze the page: draw a page of them whenever the end comes near
+  let visible = [], drawn = 0;
+  const end = document.createElement("div");
+  els.grid.after(end);
+  function drawMore() {
+    els.grid.append(...visible.slice(drawn, drawn + 60).map((product, index) => productCard(product, index)));
+    drawn = Math.min(visible.length, drawn + 60);
+  }
+  new IntersectionObserver(seen => { if (seen[0].isIntersecting && drawn < visible.length) { drawMore(); requestAnimationFrame(watchEnd); } }, { rootMargin: "1200px" }).observe(end);
+  function watchEnd() { if (drawn < visible.length && end.getBoundingClientRect().top < innerHeight + 1200) { drawMore(); requestAnimationFrame(watchEnd); } }
+  document.addEventListener("godkit:pictures", () => { if (products.length) render(); });
+
   function render() {
     const items = sortProducts(filteredProducts());
-    els.grid.replaceChildren(...items.map((product, index) => productCard(product, index)));
+    visible = items; drawn = 0;
+    els.grid.replaceChildren();
+    drawMore();
     els.resultCount.textContent = items.length.toLocaleString();
     els.savedCount.textContent = state.saved.size;
     els.savedToggle.setAttribute("aria-pressed", String(state.savedOnly));
@@ -343,14 +358,15 @@
     const discounts = products.filter(product => product.oldPrice > product.price).length;
     const inStock = products.filter(product => product.inStock).length;
     const drops = products.filter(product => product.trend < 0).length;
-    const savings = products.map(product => Math.max(0, product.average - product.price)).sort((a, b) => a - b);
+    const savings = products.map(product => product.average - product.price).filter(saving => saving >= 1).sort((a, b) => a - b);
     const middle = Math.floor(savings.length / 2);
     const median = savings.length % 2 ? savings[middle] : averageOf(savings.slice(Math.max(0, middle - 1), middle + 1));
     els.heroObserved.textContent = products.length.toLocaleString();
     els.heroDiscountCount.textContent = discounts.toLocaleString();
     els.heroStockRate.textContent = `${(inStock / products.length * 100).toFixed(1)}%`;
-    els.heroDrops.textContent = drops.toLocaleString();
-    els.heroMedianSaving.textContent = money(median);
+    // Both need the price history, which arrives after the catalogue
+    els.heroDrops.textContent = window.pulseProducts ? drops.toLocaleString() : "…";
+    els.heroMedianSaving.textContent = window.pulseProducts ? money(median || 0) : "…";
   }
 
   function renderActiveFilters() {
@@ -456,6 +472,7 @@
   }
 
   function openHistory(id, { preserveRange = false, focusChart = true } = {}) {
+    if (window.GodKit) return window.GodKit.open(id, visible.map(product => product.id));
     const product = products.find(p => p.id === id);
     if (!product) return;
     state.activeProductId = id;
@@ -728,7 +745,9 @@
         } catch { /* shard missing — fine */ }
       }
     }
-    await Promise.all([worker(), worker(), worker(), worker()]);
+    await Promise.all(Array.from({ length: 16 }, worker));
+    // god-kit.js draws the graphs from this
+    window.pulseProducts = products.map(p => ({ ...p, history: null, periods: periods.get(p.id) || [], lastSeen: (periods.get(p.id) || []).at(-1)?.to || "" }));
     render();
   }
 
